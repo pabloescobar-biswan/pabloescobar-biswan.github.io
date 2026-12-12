@@ -1,0 +1,149 @@
+# Har baar jab aap GitHub par code push karoge:
+#   1) Android APK banta hai   2) Website + APK dono GitHub Pages par live ho jate hain
+# Website:  https://<github-username>.github.io/<repo-name>/
+# APK:      https://<github-username>.github.io/<repo-name>/app.apk
+name: Build APK + Deploy Website
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+env:
+  APP_NAME: "Pablo Escobar"       # customer app ka naam (phone me)
+  APP_ID: "com.liveorder.app"     # ek baar rakho, phir mat badlo
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Phone se easy upload: repo me sirf live-order-app-*.zip daal do, ye step andar ki files nikal leta hai (sabse naya zip).
+      # Agar repo me web/ admin/ folder pehle se hain aur zip nahi hai to kuch nahi karta.
+      - name: Zip se files nikalo (agar zip upload kiya ho)
+        run: |
+          Z=$(ls -v live-order-app-*.zip 2>/dev/null | tail -1 || true)
+          if [ -n "$Z" ]; then echo "Zip mila: $Z"; unzip -oq "$Z" -x '.github/workflows/*'; fi
+          test -d web && test -d admin || { echo "::error::web/ ya admin/ folder nahi mila. Repo me live-order-app-*.zip upload karo."; exit 1; }
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Android wrapper (Capacitor) banao
+        env:
+          SITE_URL: ${{ vars.SITE_URL }}
+        run: |
+          mkdir -p wrap/www
+          cp -r web/. wrap/www/
+          cd wrap
+          npm init -y >/dev/null
+          npm i @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+          # SITE_URL (repo Variable) set ho to customer APK seedha live website kholti hai => website update hote hi APK me bhi update (naya APK nahi banana).
+          # Set nahi ho to files APK ke andar rehti hain (offline chalti hai, update ke liye nayi APK).
+          case "$SITE_URL" in https://*) SRV="{\"url\":\"$SITE_URL\",\"androidScheme\":\"https\"}";; *) SRV='{"androidScheme":"https"}';; esac
+          printf '{"appId":"%s","appName":"%s","webDir":"www","server":%s}' "$APP_ID" "$APP_NAME" "$SRV" > capacitor.config.json
+          case "$SITE_URL" in https://*) sed -i "s#WEBSITE_URL: \"\"#WEBSITE_URL: \"$SITE_URL\"#" www/config.js;; esac
+          npx cap add android
+          npx cap sync android
+          M=android/app/src/main/AndroidManifest.xml
+          sed -i 's#<application#<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>\n    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>\n    <uses-feature android:name="android.hardware.location.gps" android:required="false"/>\n    <application#' $M
+
+      - name: APK build karo (signed, update-ready)
+        run: bash .github/scripts/build_apk.sh wrap wrap/customer.apk
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+
+      # Private repo (free) me GitHub Pages nahi chalta, isliye customer APK Artifacts me bhi rakhi hai
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pablo-customer-apk
+          path: wrap/customer.apk
+          retention-days: 30
+
+      - name: Website + APK ek saath rakho
+        run: |
+          mkdir _site
+          cp -r web/. _site/
+          cp wrap/customer.apk _site/app.apk
+          touch _site/.nojekyll
+
+      - uses: actions/configure-pages@v5
+        continue-on-error: true
+      - uses: actions/upload-pages-artifact@v3
+        continue-on-error: true
+        with:
+          path: _site
+      - id: deployment
+        continue-on-error: true
+        uses: actions/deploy-pages@v4
+
+  # ---- Owner ka alag Admin APK (private: sirf Actions > run > Artifacts se download hota hai) ----
+  build-admin-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Phone se easy upload: repo me sirf live-order-app-*.zip daal do, ye step andar ki files nikal leta hai (sabse naya zip).
+      # Agar repo me web/ admin/ folder pehle se hain aur zip nahi hai to kuch nahi karta.
+      - name: Zip se files nikalo (agar zip upload kiya ho)
+        run: |
+          Z=$(ls -v live-order-app-*.zip 2>/dev/null | tail -1 || true)
+          if [ -n "$Z" ]; then echo "Zip mila: $Z"; unzip -oq "$Z" -x '.github/workflows/*'; fi
+          test -d web && test -d admin || { echo "::error::web/ ya admin/ folder nahi mila. Repo me live-order-app-*.zip upload karo."; exit 1; }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Admin Android wrapper banao
+        env:
+          SITE_URL: ${{ vars.SITE_URL }}
+        run: |
+          mkdir -p wrap/www
+          cp -r admin/. wrap/www/
+          cd wrap
+          npm init -y >/dev/null
+          npm i @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+          case "$SITE_URL" in https://*) sed -i "s#WEBSITE_URL: \"\"#WEBSITE_URL: \"$SITE_URL\"#" www/config.js;; esac
+          cat > capacitor.config.json <<JSON
+          {"appId":"com.liveorder.admin","appName":"Pablo Admin","webDir":"www","server":{"androidScheme":"https"}}
+          JSON
+          npx cap add android
+          npx cap sync android
+      - name: Admin APK build karo (signed, update-ready)
+        run: bash .github/scripts/build_apk.sh wrap wrap/admin.apk nolocation
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pablo-admin-apk
+          path: wrap/admin.apk
+          retention-days: 30
+          
