@@ -1,5 +1,6 @@
 # Har baar jab aap GitHub par code push karoge:
-#   1) Android APK banta hai   2) Website + APK dono GitHub Pages par live ho jate hain
+#   0) Backend (Cloudflare Worker + database) deploy hota hai   1) Android APK banta hai   2) Website + APK GitHub Pages par live ho jate hain
+# Zaroori secret: CLOUDFLARE_API_TOKEN (README / chat me steps). Optional: CLOUDFLARE_ACCOUNT_ID
 # Website:  https://<github-username>.github.io/<repo-name>/
 # APK:      https://<github-username>.github.io/<repo-name>/app.apk
 name: Build APK + Deploy Website
@@ -23,21 +24,68 @@ env:
   APP_ID: "com.liveorder.app"     # ek baar rakho, phir mat badlo
 
 jobs:
-  build-and-deploy:
+  # ---- Backend: Cloudflare Worker (database D1 pehle se bana hua hai) ----
+  backend:
     runs-on: ubuntu-latest
+    outputs:
+      api_url: ${{ steps.dep.outputs.api_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Zip se files nikalo (agar zip upload kiya ho)
+        run: |
+          Z=$(ls -v live-order-app-*.zip 2>/dev/null | tail -1 || true)
+          if [ -n "$Z" ]; then echo "Zip mila: $Z"; unzip -oq "$Z" -x '.github/workflows/*'; fi
+          test -d worker || { echo "::error::worker/ folder nahi mila. Repo me live-order-app-*.zip (v14 ya naya) upload karo."; exit 1; }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Worker deploy karo
+        id: dep
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          API_URL_OVERRIDE: ${{ vars.API_URL }}
+        run: |
+          test -n "$CLOUDFLARE_API_TOKEN" || { echo "::error::Repo secret CLOUDFLARE_API_TOKEN nahi mila. Settings > Secrets and variables > Actions me daalo."; exit 1; }
+          [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || unset CLOUDFLARE_ACCOUNT_ID
+          ACC="${CLOUDFLARE_ACCOUNT_ID:-$(curl -s -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" https://api.cloudflare.com/client/v4/accounts | python3 -c 'import sys,json; print(json.load(sys.stdin)["result"][0]["id"])' || true)}"
+          # workers.dev subdomain pehli baar nahi bana ho to bana do (ek baar ka kaam)
+          if [ -n "$ACC" ]; then
+            SUB=$(curl -s -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "https://api.cloudflare.com/client/v4/accounts/$ACC/workers/subdomain" | python3 -c 'import sys,json; print((json.load(sys.stdin).get("result") or {}).get("subdomain") or "")' || true)
+            if [ -z "$SUB" ]; then
+              echo "workers.dev subdomain bana raha hu"
+              curl -s -X PUT -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H "Content-Type: application/json" \
+                "https://api.cloudflare.com/client/v4/accounts/$ACC/workers/subdomain" -d "{\"subdomain\":\"pablo-$RANDOM$RANDOM\"}" || true
+            fi
+          fi
+          cd worker
+          npm i --no-audit --no-fund wrangler@3
+          npx wrangler deploy 2>&1 | tee ../deploy.log
+          URL=$(grep -o 'https://[A-Za-z0-9.-]*\.workers\.dev' ../deploy.log | head -1 || true)
+          [ -n "$API_URL_OVERRIDE" ] && URL="$API_URL_OVERRIDE"
+          test -n "$URL" || { echo "::error::Worker ka URL nahi mila. Repo Variable API_URL me apna workers.dev link daalo."; exit 1; }
+          echo "Backend: $URL"
+          echo "api_url=$URL" >> "$GITHUB_OUTPUT"
+          curl -fsS "$URL/health" || echo "::warning::health check abhi nahi chala (1 minute baad khud theek ho jata hai)"
+
+  build-and-deploy:
+    needs: backend
+    runs-on: ubuntu-latest
+    env:
+      API_URL: ${{ needs.backend.outputs.api_url }}
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
 
-      # Phone se easy upload: repo me sirf live-order-app-*.zip daal do, ye step andar ki files nikal leta hai (sabse naya zip).
-      # Agar repo me web/ admin/ folder pehle se hain aur zip nahi hai to kuch nahi karta.
       - name: Zip se files nikalo (agar zip upload kiya ho)
         run: |
           Z=$(ls -v live-order-app-*.zip 2>/dev/null | tail -1 || true)
           if [ -n "$Z" ]; then echo "Zip mila: $Z"; unzip -oq "$Z" -x '.github/workflows/*'; fi
           test -d web && test -d admin || { echo "::error::web/ ya admin/ folder nahi mila. Repo me live-order-app-*.zip upload karo."; exit 1; }
+          sed -i "s#API_URL: \"\"#API_URL: \"$API_URL\"#" web/config.js admin/config.js
+          grep -q "API_URL: \"https" web/config.js || { echo "::error::API_URL config.js me nahi bhara"; exit 1; }
 
       - uses: actions/setup-node@v4
         with:
@@ -57,8 +105,6 @@ jobs:
           cd wrap
           npm init -y >/dev/null
           npm i @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
-          # SITE_URL (repo Variable) set ho to customer APK seedha live website kholti hai => website update hote hi APK me bhi update (naya APK nahi banana).
-          # Set nahi ho to files APK ke andar rehti hain (offline chalti hai, update ke liye nayi APK).
           case "$SITE_URL" in https://*) SRV="{\"url\":\"$SITE_URL\",\"androidScheme\":\"https\"}";; *) SRV='{"androidScheme":"https"}';; esac
           printf '{"appId":"%s","appName":"%s","webDir":"www","server":%s}' "$APP_ID" "$APP_NAME" "$SRV" > capacitor.config.json
           case "$SITE_URL" in https://*) sed -i "s#WEBSITE_URL: \"\"#WEBSITE_URL: \"$SITE_URL\"#" www/config.js;; esac
@@ -75,7 +121,6 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
 
-      # Private repo (free) me GitHub Pages nahi chalta, isliye customer APK Artifacts me bhi rakhi hai
       - uses: actions/upload-artifact@v4
         with:
           name: pablo-customer-apk
@@ -99,19 +144,21 @@ jobs:
         continue-on-error: true
         uses: actions/deploy-pages@v4
 
-  # ---- Owner ka alag Admin APK (private: sirf Actions > run > Artifacts se download hota hai) ----
   build-admin-apk:
+    needs: backend
     runs-on: ubuntu-latest
+    env:
+      API_URL: ${{ needs.backend.outputs.api_url }}
     steps:
       - uses: actions/checkout@v4
 
-      # Phone se easy upload: repo me sirf live-order-app-*.zip daal do, ye step andar ki files nikal leta hai (sabse naya zip).
-      # Agar repo me web/ admin/ folder pehle se hain aur zip nahi hai to kuch nahi karta.
       - name: Zip se files nikalo (agar zip upload kiya ho)
         run: |
           Z=$(ls -v live-order-app-*.zip 2>/dev/null | tail -1 || true)
           if [ -n "$Z" ]; then echo "Zip mila: $Z"; unzip -oq "$Z" -x '.github/workflows/*'; fi
           test -d web && test -d admin || { echo "::error::web/ ya admin/ folder nahi mila. Repo me live-order-app-*.zip upload karo."; exit 1; }
+          sed -i "s#API_URL: \"\"#API_URL: \"$API_URL\"#" web/config.js admin/config.js
+          grep -q "API_URL: \"https" web/config.js || { echo "::error::API_URL config.js me nahi bhara"; exit 1; }
       - uses: actions/setup-node@v4
         with:
           node-version: 20
@@ -146,4 +193,3 @@ jobs:
           name: pablo-admin-apk
           path: wrap/admin.apk
           retention-days: 30
-          
