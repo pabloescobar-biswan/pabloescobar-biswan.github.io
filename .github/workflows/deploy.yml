@@ -1,6 +1,10 @@
 # Har baar jab aap GitHub par code push karoge:
 #   0) Backend (Cloudflare Worker + database) deploy hota hai   1) Android APK banta hai   2) Website + APK GitHub Pages par live ho jate hain
-# Zaroori secret: CLOUDFLARE_API_TOKEN (README / chat me steps). Optional: CLOUDFLARE_ACCOUNT_ID
+# Zaroori secret: CLOUDFLARE_API_TOKEN (permissions: Workers Scripts Edit + D1 Edit + Account Settings Read)
+# Optional secrets: CLOUDFLARE_ACCOUNT_ID, ADMIN_PIN (4-12 digit; deploy par admin PIN khud set ho jata hai)
+# Database, tables, workers.dev link aur website ka link sab khud ban jate hain
+# v26: har run par build number (run number) website, customer APK aur admin APK me bhar jata hai + site par version.json banta hai.
+#      Isse purani APK / website ko pata chal jata hai ki naya update aaya (customer: download bar, admin: GitHub link bar).
 # Website:  https://<github-username>.github.io/<repo-name>/
 # APK:      https://<github-username>.github.io/<repo-name>/app.apk
 name: Build APK + Deploy Website
@@ -20,7 +24,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  APP_NAME: "Pablo Escobar"       # customer app ka naam (phone me)
+  APP_NAME: "Pabloescobar"       # customer app ka naam (phone me)
   APP_ID: "com.liveorder.app"     # ek baar rakho, phir mat badlo
 
 jobs:
@@ -39,6 +43,38 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
+      - name: Database (D1) khud dhundo ya banao + tables + admin PIN
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          ADMIN_PIN: ${{ secrets.ADMIN_PIN }}
+        run: |
+          test -n "$CLOUDFLARE_API_TOKEN" || { echo "::error::Repo secret CLOUDFLARE_API_TOKEN nahi mila. Settings > Secrets and variables > Actions me daalo."; exit 1; }
+          [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || unset CLOUDFLARE_ACCOUNT_ID
+          ACC="${CLOUDFLARE_ACCOUNT_ID:-$(curl -s -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" https://api.cloudflare.com/client/v4/accounts | python3 -c 'import sys,json; print(json.load(sys.stdin)["result"][0]["id"])' || true)}"
+          if [ -n "$ACC" ]; then
+            export CLOUDFLARE_ACCOUNT_ID="$ACC"
+            API="https://api.cloudflare.com/client/v4/accounts/$ACC/d1/database"
+            ID=$(curl -s -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$API?name=pablo-db" | python3 -c 'import sys,json; d=json.load(sys.stdin); r=d.get("result") or []; print(next((x.get("uuid","") for x in r if x.get("name")=="pablo-db"),""))' || true)
+            if [ -z "$ID" ]; then
+              echo "Database nahi mila, naya bana raha hu"
+              ID=$(curl -s -X POST -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H "Content-Type: application/json" "$API" -d '{"name":"pablo-db"}' | python3 -c 'import sys,json; d=json.load(sys.stdin); print((d.get("result") or {}).get("uuid",""))' || true)
+            fi
+            if [ -n "$ID" ]; then
+              sed -i "s#database_id = \".*\"#database_id = \"$ID\"#" worker/wrangler.toml
+              echo "Database id: $ID"
+            else
+              echo "::warning::Database id nahi mila (token me D1 Edit permission chahiye). Purana id use hoga."
+            fi
+          fi
+          cd worker
+          npm i --no-audit --no-fund wrangler@3
+          # schema.sql me sab kuch 'if not exists' hai, isliye har baar chalana safe hai
+          npx wrangler d1 execute pablo-db --remote --file=schema.sql || echo "::warning::Tables ka setup abhi nahi chala (token me D1 Edit permission dekho)"
+          if [ -n "$ADMIN_PIN" ]; then
+            node make_pin_sql.js "$ADMIN_PIN" > ../pin.sql && npx wrangler d1 execute pablo-db --remote --file=../pin.sql && echo "Admin PIN set ho gaya" || echo "::warning::Admin PIN set nahi hua (PIN 4 se 12 digit ka number hona chahiye)"
+            rm -f ../pin.sql
+          fi
       - name: Worker deploy karo
         id: dep
         env:
@@ -79,6 +115,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Phone se easy upload: repo me sirf live-order-app-*.zip daal do, ye step andar ki files nikal leta hai (sabse naya zip).
+      # Agar repo me web/ admin/ folder pehle se hain aur zip nahi hai to kuch nahi karta.
       - name: Zip se files nikalo (agar zip upload kiya ho)
         run: |
           Z=$(ls -v live-order-app-*.zip 2>/dev/null | tail -1 || true)
@@ -86,6 +124,9 @@ jobs:
           test -d web && test -d admin || { echo "::error::web/ ya admin/ folder nahi mila. Repo me live-order-app-*.zip upload karo."; exit 1; }
           sed -i "s#API_URL: \"\"#API_URL: \"$API_URL\"#" web/config.js admin/config.js
           grep -q "API_URL: \"https" web/config.js || { echo "::error::API_URL config.js me nahi bhara"; exit 1; }
+          # Build number (run number): update check isi se hota hai
+          sed -i "s#APP_BUILD: \"0\"#APP_BUILD: \"$GITHUB_RUN_NUMBER\"#" web/config.js admin/config.js
+          grep -q "APP_BUILD: \"$GITHUB_RUN_NUMBER\"" web/config.js || echo "::warning::APP_BUILD config.js me nahi bhara (update suchna kaam nahi karegi). Naya zip upload karo."
 
       - uses: actions/setup-node@v4
         with:
@@ -99,19 +140,33 @@ jobs:
       - name: Android wrapper (Capacitor) banao
         env:
           SITE_URL: ${{ vars.SITE_URL }}
+          IS_PRIVATE: ${{ github.event.repository.private }}
         run: |
+          # SITE_URL variable na ho aur repo public ho to website ka link khud nikal lo
+          if [ -z "$SITE_URL" ] && [ "$IS_PRIVATE" = "false" ]; then
+            OWN="${GITHUB_REPOSITORY_OWNER,,}"; REPO="${GITHUB_REPOSITORY#*/}"
+            if [ "${REPO,,}" = "$OWN.github.io" ]; then SITE_URL="https://$OWN.github.io/"; else SITE_URL="https://$OWN.github.io/$REPO/"; fi
+            echo "SITE_URL khud set: $SITE_URL"
+          fi
           mkdir -p wrap/www
           cp -r web/. wrap/www/
           cd wrap
           npm init -y >/dev/null
           npm i @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+          # SITE_URL (repo Variable) set ho to customer APK seedha live website kholti hai => website update hote hi APK me bhi update (naya APK nahi banana).
+          # Set nahi ho to files APK ke andar rehti hain (offline chalti hai, update ke liye nayi APK).
           case "$SITE_URL" in https://*) SRV="{\"url\":\"$SITE_URL\",\"androidScheme\":\"https\"}";; *) SRV='{"androidScheme":"https"}';; esac
-          printf '{"appId":"%s","appName":"%s","webDir":"www","server":%s}' "$APP_ID" "$APP_NAME" "$SRV" > capacitor.config.json
+          # appendUserAgent: APK ko apna build number pata rehta hai (live-mode me bhi)
+          printf '{"appId":"%s","appName":"%s","webDir":"www","server":%s,"android":{"appendUserAgent":"PabloApk/%s"}}' "$APP_ID" "$APP_NAME" "$SRV" "$GITHUB_RUN_NUMBER" > capacitor.config.json
           case "$SITE_URL" in https://*) sed -i "s#WEBSITE_URL: \"\"#WEBSITE_URL: \"$SITE_URL\"#" www/config.js;; esac
+          # Bundled APK website ka version.json padh sake, isliye CSP me sirf website ka origin jodo
+          ORIGIN=$(printf '%s' "$SITE_URL" | sed -nE 's#^(https://[^/]+).*#\1#p')
+          if [ -n "$ORIGIN" ]; then sed -i "s#connect-src 'self'#connect-src 'self' $ORIGIN#" www/index.html; fi
           npx cap add android
           npx cap sync android
           M=android/app/src/main/AndroidManifest.xml
           sed -i 's#<application#<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>\n    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>\n    <uses-feature android:name="android.hardware.location.gps" android:required="false"/>\n    <application#' $M
+          bash ../.github/scripts/add_location_guard.sh . "$APP_ID"
 
       - name: APK build karo (signed, update-ready)
         run: bash .github/scripts/build_apk.sh wrap wrap/customer.apk
@@ -121,6 +176,7 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
 
+      # Private repo (free) me GitHub Pages nahi chalta, isliye customer APK Artifacts me bhi rakhi hai
       - uses: actions/upload-artifact@v4
         with:
           name: pablo-customer-apk
@@ -133,7 +189,19 @@ jobs:
           cp -r web/. _site/
           cp wrap/customer.apk _site/app.apk
           touch _site/.nojekyll
+          # Naye update ka suchna-patra: purani APK/website isko padhkar jaanti hai ki naya version aaya
+          VER=$(grep -o 'APP_VERSION: "[^"]*"' web/config.js | head -1 | cut -d'"' -f2)
+          printf '{"build":%s,"version":"%s","apk":"app.apk","time":"%s"}\n' "$GITHUB_RUN_NUMBER" "$VER" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > _site/version.json
+          cat _site/version.json
 
+      - name: GitHub Pages ko khud ON karo (Source = GitHub Actions)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X POST "repos/$GITHUB_REPOSITORY/pages" -f build_type=workflow >/dev/null 2>&1 \
+            || gh api -X PUT "repos/$GITHUB_REPOSITORY/pages" -f build_type=workflow >/dev/null 2>&1 \
+            || echo "Pages auto-ON nahi hua (Settings > Pages > Source = GitHub Actions haath se kar do)"
       - uses: actions/configure-pages@v5
         continue-on-error: true
       - uses: actions/upload-pages-artifact@v3
@@ -144,6 +212,7 @@ jobs:
         continue-on-error: true
         uses: actions/deploy-pages@v4
 
+  # ---- Owner ka alag Admin APK (private: sirf Actions > run > Artifacts se download hota hai) ----
   build-admin-apk:
     needs: backend
     runs-on: ubuntu-latest
@@ -152,6 +221,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Phone se easy upload: repo me sirf live-order-app-*.zip daal do, ye step andar ki files nikal leta hai (sabse naya zip).
+      # Agar repo me web/ admin/ folder pehle se hain aur zip nahi hai to kuch nahi karta.
       - name: Zip se files nikalo (agar zip upload kiya ho)
         run: |
           Z=$(ls -v live-order-app-*.zip 2>/dev/null | tail -1 || true)
@@ -159,6 +230,9 @@ jobs:
           test -d web && test -d admin || { echo "::error::web/ ya admin/ folder nahi mila. Repo me live-order-app-*.zip upload karo."; exit 1; }
           sed -i "s#API_URL: \"\"#API_URL: \"$API_URL\"#" web/config.js admin/config.js
           grep -q "API_URL: \"https" web/config.js || { echo "::error::API_URL config.js me nahi bhara"; exit 1; }
+          # Build number (run number): update check isi se hota hai
+          sed -i "s#APP_BUILD: \"0\"#APP_BUILD: \"$GITHUB_RUN_NUMBER\"#" web/config.js admin/config.js
+          grep -q "APP_BUILD: \"$GITHUB_RUN_NUMBER\"" web/config.js || echo "::warning::APP_BUILD config.js me nahi bhara (update suchna kaam nahi karegi). Naya zip upload karo."
       - uses: actions/setup-node@v4
         with:
           node-version: 20
@@ -169,15 +243,26 @@ jobs:
       - name: Admin Android wrapper banao
         env:
           SITE_URL: ${{ vars.SITE_URL }}
+          IS_PRIVATE: ${{ github.event.repository.private }}
         run: |
+          # SITE_URL variable na ho aur repo public ho to website ka link khud nikal lo
+          if [ -z "$SITE_URL" ] && [ "$IS_PRIVATE" = "false" ]; then
+            OWN="${GITHUB_REPOSITORY_OWNER,,}"; REPO="${GITHUB_REPOSITORY#*/}"
+            if [ "${REPO,,}" = "$OWN.github.io" ]; then SITE_URL="https://$OWN.github.io/"; else SITE_URL="https://$OWN.github.io/$REPO/"; fi
+            echo "SITE_URL khud set: $SITE_URL"
+          fi
           mkdir -p wrap/www
           cp -r admin/. wrap/www/
           cd wrap
           npm init -y >/dev/null
           npm i @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
           case "$SITE_URL" in https://*) sed -i "s#WEBSITE_URL: \"\"#WEBSITE_URL: \"$SITE_URL\"#" www/config.js;; esac
+          # Admin APK ko naye admin build ka pata chale: GitHub Actions ka link (sirf private admin APK me) + website ka origin CSP me
+          sed -i "s#ACTIONS_URL: \"\"#ACTIONS_URL: \"https://github.com/$GITHUB_REPOSITORY/actions\"#" www/config.js
+          ORIGIN=$(printf '%s' "$SITE_URL" | sed -nE 's#^(https://[^/]+).*#\1#p')
+          if [ -n "$ORIGIN" ]; then sed -i "s#connect-src 'self'#connect-src 'self' $ORIGIN#" www/index.html; fi
           cat > capacitor.config.json <<JSON
-          {"appId":"com.liveorder.admin","appName":"Pablo Admin","webDir":"www","server":{"androidScheme":"https"}}
+          {"appId":"com.liveorder.admin","appName":"Pabloescobar Admin","webDir":"www","server":{"androidScheme":"https"}}
           JSON
           npx cap add android
           npx cap sync android
@@ -193,3 +278,4 @@ jobs:
           name: pablo-admin-apk
           path: wrap/admin.apk
           retention-days: 30
+          
