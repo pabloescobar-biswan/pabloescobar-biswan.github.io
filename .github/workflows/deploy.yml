@@ -3,6 +3,8 @@
 # Zaroori secret: CLOUDFLARE_API_TOKEN (permissions: Workers Scripts Edit + D1 Edit + Account Settings Read)
 # Optional secrets: CLOUDFLARE_ACCOUNT_ID, ADMIN_PIN (4-12 digit; deploy par admin PIN khud set ho jata hai)
 # Database, tables, workers.dev link aur website ka link sab khud ban jate hain
+# v31: Delivery (Rider) app jodi: 3rd APK (background location), website par /rider/ + rider.apk, order accept par rider auto-assign.
+# v30: har run par GitHub Release (latest) me customer APK ka permanent link + run summary me sab links (website, APK, admin APK) dikhte hain.
 # v26: har run par build number (run number) website, customer APK aur admin APK me bhar jata hai + site par version.json banta hai.
 #      Isse purani APK / website ko pata chal jata hai ki naya update aaya (customer: download bar, admin: GitHub link bar).
 # Website:  https://<github-username>.github.io/<repo-name>/
@@ -15,7 +17,7 @@ on:
   workflow_dispatch: {}
 
 permissions:
-  contents: read
+  contents: write      # GitHub Release (APK link) ke liye
   pages: write
   id-token: write
 
@@ -31,6 +33,7 @@ jobs:
   # ---- Backend: Cloudflare Worker (database D1 pehle se bana hua hai) ----
   backend:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     outputs:
       api_url: ${{ steps.dep.outputs.api_url }}
     steps:
@@ -105,8 +108,12 @@ jobs:
           curl -fsS "$URL/health" || echo "::warning::health check abhi nahi chala (1 minute baad khud theek ho jata hai)"
 
   build-and-deploy:
-    needs: backend
+    needs: [backend, build-rider-apk]
+    if: ${{ !cancelled() && needs.backend.result == 'success' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      page_url: ${{ steps.deployment.outputs.page_url }}
     env:
       API_URL: ${{ needs.backend.outputs.api_url }}
     environment:
@@ -122,10 +129,11 @@ jobs:
           Z=$(ls -v live-order-app-*.zip 2>/dev/null | tail -1 || true)
           if [ -n "$Z" ]; then echo "Zip mila: $Z"; unzip -oq "$Z" -x '.github/workflows/*'; fi
           test -d web && test -d admin || { echo "::error::web/ ya admin/ folder nahi mila. Repo me live-order-app-*.zip upload karo."; exit 1; }
-          sed -i "s#API_URL: \"\"#API_URL: \"$API_URL\"#" web/config.js admin/config.js
+          CFGS="web/config.js admin/config.js"; if [ -f rider/config.js ]; then CFGS="$CFGS rider/config.js"; fi
+          sed -i "s#API_URL: \"\"#API_URL: \"$API_URL\"#" $CFGS
           grep -q "API_URL: \"https" web/config.js || { echo "::error::API_URL config.js me nahi bhara"; exit 1; }
           # Build number (run number): update check isi se hota hai
-          sed -i "s#APP_BUILD: \"0\"#APP_BUILD: \"$GITHUB_RUN_NUMBER\"#" web/config.js admin/config.js
+          sed -i "s#APP_BUILD: \"0\"#APP_BUILD: \"$GITHUB_RUN_NUMBER\"#" $CFGS
           grep -q "APP_BUILD: \"$GITHUB_RUN_NUMBER\"" web/config.js || echo "::warning::APP_BUILD config.js me nahi bhara (update suchna kaam nahi karegi). Naya zip upload karo."
 
       - uses: actions/setup-node@v4
@@ -152,7 +160,7 @@ jobs:
           cp -r web/. wrap/www/
           cd wrap
           npm init -y >/dev/null
-          npm i @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+          npm i @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/local-notifications@6
           # SITE_URL (repo Variable) set ho to customer APK seedha live website kholti hai => website update hote hi APK me bhi update (naya APK nahi banana).
           # Set nahi ho to files APK ke andar rehti hain (offline chalti hai, update ke liye nayi APK).
           case "$SITE_URL" in https://*) SRV="{\"url\":\"$SITE_URL\",\"androidScheme\":\"https\"}";; *) SRV='{"androidScheme":"https"}';; esac
@@ -165,6 +173,7 @@ jobs:
           npx cap add android
           npx cap sync android
           M=android/app/src/main/AndroidManifest.xml
+          grep -q POST_NOTIFICATIONS $M || sed -i 's#<application#<uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>\n    <application#' $M
           sed -i 's#<application#<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>\n    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>\n    <uses-feature android:name="android.hardware.location.gps" android:required="false"/>\n    <application#' $M
           bash ../.github/scripts/add_location_guard.sh . "$APP_ID"
 
@@ -183,11 +192,37 @@ jobs:
           path: wrap/customer.apk
           retention-days: 30
 
+      # Customer APK ka PERMANENT direct link (GitHub Release "latest"). Har run par wahi APK badal jati hai.
+      # Rider (delivery boy) APK alag job me banti hai; yaha sirf utha kar website/Release me rakhte hain
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: pablo-rider-apk
+          path: rider-apk
+
+      - name: Customer APK ko GitHub Release (latest) me rakho
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp wrap/customer.apk pablo-customer.apk
+          gh release view latest >/dev/null 2>&1 || gh release create latest --title "Latest APK" --notes "Sabse naya customer + rider APK. Har deploy par apne aap badalte hain." --latest=false
+          gh release upload latest pablo-customer.apk --clobber
+          echo "Release link: https://github.com/$GITHUB_REPOSITORY/releases/download/latest/pablo-customer.apk"
+          if [ -f rider-apk/rider.apk ]; then
+            cp rider-apk/rider.apk pablo-rider.apk
+            gh release upload latest pablo-rider.apk --clobber
+            echo "Rider release link: https://github.com/$GITHUB_REPOSITORY/releases/download/latest/pablo-rider.apk"
+          fi
+
       - name: Website + APK ek saath rakho
         run: |
           mkdir _site
           cp -r web/. _site/
           cp wrap/customer.apk _site/app.apk
+          # Rider app: APK (download link) + browser version (/rider/) jo bina install ke test ho sake
+          if [ -f rider-apk/rider.apk ]; then cp rider-apk/rider.apk _site/rider.apk; else echo "::warning::Rider APK nahi mili, website bina rider.apk ke ja rahi hai"; fi
+          if [ -d rider ]; then mkdir -p _site/rider && cp -r rider/. _site/rider/; fi
           touch _site/.nojekyll
           # Naye update ka suchna-patra: purani APK/website isko padhkar jaanti hai ki naya version aaya
           VER=$(grep -o 'APP_VERSION: "[^"]*"' web/config.js | head -1 | cut -d'"' -f2)
@@ -212,10 +247,68 @@ jobs:
         continue-on-error: true
         uses: actions/deploy-pages@v4
 
+  # ---- Delivery boy (Rider) APK: background location ke saath. Admin code deta hai, rider app me ek baar daalta hai ----
+  build-rider-apk:
+    needs: backend
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      API_URL: ${{ needs.backend.outputs.api_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Zip se files nikalo (agar zip upload kiya ho)
+        run: |
+          Z=$(ls -v live-order-app-*.zip 2>/dev/null | tail -1 || true)
+          if [ -n "$Z" ]; then echo "Zip mila: $Z"; unzip -oq "$Z" -x '.github/workflows/*'; fi
+          test -d rider || { echo "::error::rider/ folder nahi mila. Repo me live-order-app-v31.zip (ya naya) upload karo."; exit 1; }
+          sed -i "s#API_URL: \"\"#API_URL: \"$API_URL\"#" rider/config.js
+          grep -q "API_URL: \"https" rider/config.js || { echo "::error::API_URL rider/config.js me nahi bhara"; exit 1; }
+          sed -i "s#APP_BUILD: \"0\"#APP_BUILD: \"$GITHUB_RUN_NUMBER\"#" rider/config.js
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Rider Android wrapper banao
+        run: |
+          mkdir -p wrap/www
+          cp -r rider/. wrap/www/
+          cd wrap
+          npm init -y >/dev/null
+          # background-geolocation ka exact version pinned (Capacitor 6 ke saath chalta hai)
+          npm i @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/local-notifications@6 @capacitor-community/background-geolocation@1.2.26
+          cat > capacitor.config.json <<JSON
+          {"appId":"com.liveorder.rider","appName":"Pablo Rider","webDir":"www","server":{"androidScheme":"https"}}
+          JSON
+          npx cap add android
+          npx cap sync android
+          grep -q BackgroundGeolocation android/app/src/main/assets/capacitor.plugins.json || { echo "::error::background-geolocation plugin register nahi hua"; exit 1; }
+          M=android/app/src/main/AndroidManifest.xml
+          grep -q POST_NOTIFICATIONS $M || sed -i 's#<application#<uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>\n    <application#' $M
+          # Android 14+ me foreground service (location) ki permissions hamesha manifest me honi chahiye
+          for P in FOREGROUND_SERVICE FOREGROUND_SERVICE_LOCATION ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION; do
+            grep -q "android.permission.$P\"" $M || sed -i "s#<application#<uses-permission android:name=\"android.permission.$P\"/>\n    <application#" $M
+          done
+      - name: Rider APK build karo (signed, update-ready)
+        run: bash .github/scripts/build_apk.sh wrap wrap/rider.apk
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pablo-rider-apk
+          path: wrap/rider.apk
+          retention-days: 30
+
   # ---- Owner ka alag Admin APK (private: sirf Actions > run > Artifacts se download hota hai) ----
   build-admin-apk:
     needs: backend
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       API_URL: ${{ needs.backend.outputs.api_url }}
     steps:
@@ -228,10 +321,11 @@ jobs:
           Z=$(ls -v live-order-app-*.zip 2>/dev/null | tail -1 || true)
           if [ -n "$Z" ]; then echo "Zip mila: $Z"; unzip -oq "$Z" -x '.github/workflows/*'; fi
           test -d web && test -d admin || { echo "::error::web/ ya admin/ folder nahi mila. Repo me live-order-app-*.zip upload karo."; exit 1; }
-          sed -i "s#API_URL: \"\"#API_URL: \"$API_URL\"#" web/config.js admin/config.js
+          CFGS="web/config.js admin/config.js"; if [ -f rider/config.js ]; then CFGS="$CFGS rider/config.js"; fi
+          sed -i "s#API_URL: \"\"#API_URL: \"$API_URL\"#" $CFGS
           grep -q "API_URL: \"https" web/config.js || { echo "::error::API_URL config.js me nahi bhara"; exit 1; }
           # Build number (run number): update check isi se hota hai
-          sed -i "s#APP_BUILD: \"0\"#APP_BUILD: \"$GITHUB_RUN_NUMBER\"#" web/config.js admin/config.js
+          sed -i "s#APP_BUILD: \"0\"#APP_BUILD: \"$GITHUB_RUN_NUMBER\"#" $CFGS
           grep -q "APP_BUILD: \"$GITHUB_RUN_NUMBER\"" web/config.js || echo "::warning::APP_BUILD config.js me nahi bhara (update suchna kaam nahi karegi). Naya zip upload karo."
       - uses: actions/setup-node@v4
         with:
@@ -246,36 +340,4 @@ jobs:
           IS_PRIVATE: ${{ github.event.repository.private }}
         run: |
           # SITE_URL variable na ho aur repo public ho to website ka link khud nikal lo
-          if [ -z "$SITE_URL" ] && [ "$IS_PRIVATE" = "false" ]; then
-            OWN="${GITHUB_REPOSITORY_OWNER,,}"; REPO="${GITHUB_REPOSITORY#*/}"
-            if [ "${REPO,,}" = "$OWN.github.io" ]; then SITE_URL="https://$OWN.github.io/"; else SITE_URL="https://$OWN.github.io/$REPO/"; fi
-            echo "SITE_URL khud set: $SITE_URL"
-          fi
-          mkdir -p wrap/www
-          cp -r admin/. wrap/www/
-          cd wrap
-          npm init -y >/dev/null
-          npm i @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
-          case "$SITE_URL" in https://*) sed -i "s#WEBSITE_URL: \"\"#WEBSITE_URL: \"$SITE_URL\"#" www/config.js;; esac
-          # Admin APK ko naye admin build ka pata chale: GitHub Actions ka link (sirf private admin APK me) + website ka origin CSP me
-          sed -i "s#ACTIONS_URL: \"\"#ACTIONS_URL: \"https://github.com/$GITHUB_REPOSITORY/actions\"#" www/config.js
-          ORIGIN=$(printf '%s' "$SITE_URL" | sed -nE 's#^(https://[^/]+).*#\1#p')
-          if [ -n "$ORIGIN" ]; then sed -i "s#connect-src 'self'#connect-src 'self' $ORIGIN#" www/index.html; fi
-          cat > capacitor.config.json <<JSON
-          {"appId":"com.liveorder.admin","appName":"Pabloescobar Admin","webDir":"www","server":{"androidScheme":"https"}}
-          JSON
-          npx cap add android
-          npx cap sync android
-      - name: Admin APK build karo (signed, update-ready)
-        run: bash .github/scripts/build_apk.sh wrap wrap/admin.apk nolocation
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-      - uses: actions/upload-artifact@v4
-        with:
-          name: pablo-admin-apk
-          path: wrap/admin.apk
-          retention-days: 30
-          
+          if [ -z "$SITE_URL" ] && [ "$IS
