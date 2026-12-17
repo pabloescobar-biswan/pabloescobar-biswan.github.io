@@ -340,4 +340,78 @@ jobs:
           IS_PRIVATE: ${{ github.event.repository.private }}
         run: |
           # SITE_URL variable na ho aur repo public ho to website ka link khud nikal lo
-          if [ -z "$SITE_URL" ] && [ "$IS
+          if [ -z "$SITE_URL" ] && [ "$IS_PRIVATE" = "false" ]; then
+            OWN="${GITHUB_REPOSITORY_OWNER,,}"; REPO="${GITHUB_REPOSITORY#*/}"
+            if [ "${REPO,,}" = "$OWN.github.io" ]; then SITE_URL="https://$OWN.github.io/"; else SITE_URL="https://$OWN.github.io/$REPO/"; fi
+            echo "SITE_URL khud set: $SITE_URL"
+          fi
+          mkdir -p wrap/www
+          cp -r admin/. wrap/www/
+          cd wrap
+          npm init -y >/dev/null
+          npm i @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/local-notifications@6
+          case "$SITE_URL" in https://*) sed -i "s#WEBSITE_URL: \"\"#WEBSITE_URL: \"$SITE_URL\"#" www/config.js;; esac
+          # Admin APK ko naye admin build ka pata chale: GitHub Actions ka link (sirf private admin APK me) + website ka origin CSP me
+          sed -i "s#ACTIONS_URL: \"\"#ACTIONS_URL: \"https://github.com/$GITHUB_REPOSITORY/actions\"#" www/config.js
+          ORIGIN=$(printf '%s' "$SITE_URL" | sed -nE 's#^(https://[^/]+).*#\1#p')
+          if [ -n "$ORIGIN" ]; then sed -i "s#connect-src 'self'#connect-src 'self' $ORIGIN#" www/index.html; fi
+          cat > capacitor.config.json <<JSON
+          {"appId":"com.liveorder.admin","appName":"Pabloescobar Admin","webDir":"www","server":{"androidScheme":"https"}}
+          JSON
+          npx cap add android
+          npx cap sync android
+          M=android/app/src/main/AndroidManifest.xml
+          grep -q POST_NOTIFICATIONS $M || sed -i 's#<application#<uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>\n    <application#' $M
+      - name: Admin APK build karo (signed, update-ready)
+        run: bash .github/scripts/build_apk.sh wrap wrap/admin.apk nolocation
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pablo-admin-apk
+          path: wrap/admin.apk
+          retention-days: 30
+
+  # ---- Har run ke end me sab direct links ek jagah (Actions > run > Summary) ----
+  summary:
+    needs: [backend, build-and-deploy, build-admin-apk, build-rider-apk]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Links likho
+        env:
+          API: ${{ needs.backend.outputs.api_url }}
+          PAGE: ${{ needs.build-and-deploy.outputs.page_url }}
+          R_BACKEND: ${{ needs.backend.result }}
+          R_SITE: ${{ needs.build-and-deploy.result }}
+          R_ADMIN: ${{ needs.build-admin-apk.result }}
+          R_RIDER: ${{ needs.build-rider-apk.result }}
+          VARS_SITE: ${{ vars.SITE_URL }}
+        run: |
+          REPO="$GITHUB_REPOSITORY"; RUN="https://github.com/$REPO/actions/runs/$GITHUB_RUN_ID"
+          OWN="${GITHUB_REPOSITORY_OWNER,,}"; NAME="${REPO#*/}"
+          if [ "$NAME" = "$OWN.github.io" ]; then DEF="https://$OWN.github.io/"; else DEF="https://$OWN.github.io/$NAME/"; fi
+          SITE="${PAGE:-${VARS_SITE:-$DEF}}"
+          {
+            echo "## Build #$GITHUB_RUN_NUMBER"
+            echo "| Kaam | Status |"
+            echo "|---|---|"
+            echo "| Backend (Cloudflare) | $R_BACKEND |"
+            echo "| Website + customer APK | $R_SITE |"
+            echo "| Admin APK | $R_ADMIN |"
+            echo "| Rider (delivery) APK | $R_RIDER |"
+            echo
+            echo "### Direct links"
+            echo "- Website: $SITE"
+            echo "- Customer APK (website se): ${SITE%/}/app.apk"
+            echo "- Customer APK (GitHub Release): https://github.com/$REPO/releases/download/latest/pablo-customer.apk"
+            echo "- Rider app (browser, test ke liye): ${SITE%/}/rider/"
+            echo "- Rider APK (delivery boy ko bhejo): ${SITE%/}/rider.apk"
+            echo "- Rider APK (GitHub Release): https://github.com/$REPO/releases/download/latest/pablo-rider.apk"
+            echo "- Admin APK (private): $RUN  (neeche Artifacts > pablo-admin-apk)"
+            if [ -n "$API" ]; then echo "- Backend API: $API/health"; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_STEP_SUMMARY"
